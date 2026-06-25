@@ -9,6 +9,7 @@ from graph import build_graph
 
 def main():
     app = build_graph()
+    chat_history = []  # [("human", "..."), ("ai", "..."), ...] across the session
     print("Financial RAG assistant. Type 'exit' to quit.\n")
 
     while True:
@@ -21,6 +22,7 @@ def main():
         result = app.invoke({
             "question": question,
             "original_question": question,
+            "chat_history": chat_history,
             "documents": [],
             "generation": "",
             "retries": 0,
@@ -37,6 +39,10 @@ def main():
             for s in sources:
                 print(f"  - {s}")
         print()
+
+        chat_history.append(("human", question))
+        chat_history.append(("ai", result["generation"]))
+        chat_history = chat_history[-10:]  # keep last 5 exchanges, bound the prompt size
 
 
 if __name__ == "__main__":

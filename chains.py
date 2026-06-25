@@ -98,3 +98,17 @@ rewrite_prompt = ChatPromptTemplate.from_messages([
     ("human", "Original question: {question}"),
 ])
 query_rewriter = rewrite_prompt | llm | StrOutputParser()
+
+
+# ---------- Contextualizer (multi-turn follow-ups) ----------
+contextualize_prompt = ChatPromptTemplate.from_messages([
+    ("system",
+     "Given a chat history and the latest user question, which might reference "
+     "something earlier in the conversation (e.g. 'that', 'it', 'compared to "
+     "last year'), rewrite the latest question into a standalone question that "
+     "can be understood with no chat history at all. If it's already "
+     "standalone, return it unchanged. Output ONLY the question, no preamble, "
+     "no quotes."),
+    ("human", "Chat history:\n{chat_history}\n\nLatest question: {question}"),
+])
+contextualize_chain = contextualize_prompt | llm | StrOutputParser()

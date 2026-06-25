@@ -1,16 +1,20 @@
 """
 LangGraph pipeline implementing a Corrective-RAG style flow:
 
-    retrieve -> grade_documents -> (generate | rewrite_query -> retrieve)
+    contextualize -> retrieve -> grade_documents -> (generate | rewrite_query -> retrieve)
     generate -> grade_generation -> (END | rewrite_query -> retrieve)
 
-This is the part that makes answers reliable: a bad retrieval gets a
-rewritten query and another pass instead of being fed straight to the
-LLM, and an answer that isn't grounded in the retrieved chunks (or
-doesn't address the question) gets sent back for another attempt
-instead of being returned as-is.
+contextualize resolves follow-up questions ("how does that compare to last
+year?") against chat_history into a standalone question before anything
+else runs, which is what makes multi-turn conversation work.
+
+The corrective loop is what makes single-turn answers reliable: a bad
+retrieval gets a rewritten query and another pass instead of being fed
+straight to the LLM, and an answer that isn't grounded in the retrieved
+chunks (or doesn't address the question) gets sent back for another
+attempt instead of being returned as-is.
 """
-from typing import List, TypedDict
+from typing import List, Tuple, TypedDict
 
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -21,8 +25,9 @@ import chains
 
 
 class GraphState(TypedDict):
-    question: str            # current (possibly rewritten) query used for retrieval
-    original_question: str   # the user's actual question, always shown to the final LLM call
+    question: str               # current (possibly rewritten) query used for retrieval
+    original_question: str      # the standalone, context-resolved question shown to the final LLM call
+    chat_history: List[Tuple[str, str]]   # [("human", "..."), ("ai", "..."), ...]
     documents: List[object]
     generation: str
     retries: int
@@ -35,6 +40,27 @@ vectorstore = Chroma(
     persist_directory=config.CHROMA_DIR,
 )
 retriever = vectorstore.as_retriever(search_kwargs={"k": config.TOP_K})
+
+
+def _format_chat_history(history: List[Tuple[str, str]]) -> str:
+    lines = []
+    for role, content in history[-6:]:  # last 3 exchanges keeps the prompt small
+        prefix = "User" if role == "human" else "Assistant"
+        lines.append(f"{prefix}: {content}")
+    return "\n".join(lines)
+
+
+def contextualize(state: GraphState) -> GraphState:
+    history = state.get("chat_history") or []
+    if not history:
+        # first turn — nothing to resolve against, skip the extra LLM call
+        return {**state, "original_question": state["question"]}
+
+    standalone = chains.contextualize_chain.invoke({
+        "chat_history": _format_chat_history(history),
+        "question": state["question"],
+    })
+    return {**state, "question": standalone, "original_question": standalone}
 
 
 def retrieve(state: GraphState) -> GraphState:
@@ -113,12 +139,14 @@ def decide_after_generation(state: GraphState) -> str:
 
 def build_graph():
     graph = StateGraph(GraphState)
+    graph.add_node("contextualize", contextualize)
     graph.add_node("retrieve", retrieve)
     graph.add_node("grade_documents", grade_documents)
     graph.add_node("rewrite_query", rewrite_query)
     graph.add_node("generate", generate)
 
-    graph.set_entry_point("retrieve")
+    graph.set_entry_point("contextualize")
+    graph.add_edge("contextualize", "retrieve")
     graph.add_edge("retrieve", "grade_documents")
     graph.add_conditional_edges(
         "grade_documents",
