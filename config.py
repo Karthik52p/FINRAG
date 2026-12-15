@@ -20,7 +20,7 @@ MAX_RETRIES = int(os.getenv("MAX_RETRIES", 1))  # was 2; each retry costs LLM ca
 
 # --- Local reranker (replaces per-chunk LLM grading, costs 0 LLM calls) ---
 FETCH_K = int(os.getenv("FETCH_K", 12))            # candidates pulled from Chroma
-RERANK_TOP_N = int(os.getenv("RERANK_TOP_N", 4))   # chunks sent to the LLM
+RERANK_TOP_N = int(os.getenv("RERANK_TOP_N", 8))   # chunks sent to the LLM
 RERANK_MODEL = os.getenv("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
 RERANK_MIN_SCORE = float(os.getenv("RERANK_MIN_SCORE", 0.0))  # lower (e.g. -3) if good chunks get dropped
 
