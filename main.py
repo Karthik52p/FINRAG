@@ -4,7 +4,19 @@ CLI entry point — ask questions against the documents you ingested with ingest
 Usage:
     python main.py
 """
+from langchain_core.callbacks import BaseCallbackHandler
+
 from graph import build_graph
+
+
+class LLMCallCounter(BaseCallbackHandler):
+    """Counts chat-model calls so you can see the savings."""
+
+    def __init__(self):
+        self.count = 0
+
+    def on_chat_model_start(self, *args, **kwargs):
+        self.count += 1
 
 
 def main():
@@ -18,17 +30,23 @@ def main():
         if not question:
             continue
 
-        result = app.invoke({
-            "question": question,
-            "original_question": question,
-            "documents": [],
-            "generation": "",
-            "retries": 0,
-        })
+        counter = LLMCallCounter()
+        result = app.invoke(
+            {
+                "question": question,
+                "original_question": question,
+                "documents": [],
+                "generation": "",
+                "retries": 0,
+                "answerable": False,
+                "feedback": "",
+            },
+            config={"callbacks": [counter]},
+        )
 
         print(f"\nAnswer:\n{result['generation']}\n")
 
-        if result["documents"]:
+        if result["documents"] and result["answerable"]:
             sources = sorted({
                 f"{d.metadata.get('source', 'unknown')} (page {d.metadata.get('page', '?')})"
                 for d in result["documents"]
@@ -36,7 +54,7 @@ def main():
             print("Sources:")
             for s in sources:
                 print(f"  - {s}")
-        print()
+        print(f"\n[LLM calls: {counter.count}]\n")
 
 
 if __name__ == "__main__":
