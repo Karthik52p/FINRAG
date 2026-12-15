@@ -15,8 +15,14 @@ CHROMA_DIR = os.getenv("CHROMA_DIR", "./chroma_db")
 COLLECTION_NAME = os.getenv("COLLECTION_NAME", "financial_docs")
 
 # --- Retrieval / correction loop ---
-TOP_K = int(os.getenv("TOP_K", 6))
-MAX_RETRIES = int(os.getenv("MAX_RETRIES", 2))
+TOP_K = int(os.getenv("TOP_K", 6))  # kept for compatibility; graph.py now uses FETCH_K / RERANK_TOP_N
+MAX_RETRIES = int(os.getenv("MAX_RETRIES", 1))  # was 2; each retry costs LLM calls
+
+# --- Local reranker (replaces per-chunk LLM grading, costs 0 LLM calls) ---
+FETCH_K = int(os.getenv("FETCH_K", 12))            # candidates pulled from Chroma
+RERANK_TOP_N = int(os.getenv("RERANK_TOP_N", 4))   # chunks sent to the LLM
+RERANK_MODEL = os.getenv("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+RERANK_MIN_SCORE = float(os.getenv("RERANK_MIN_SCORE", 0.0))  # lower (e.g. -3) if good chunks get dropped
 
 # --- Chunking ---
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", 1000))
