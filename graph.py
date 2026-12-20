@@ -10,14 +10,18 @@ LLM calls per question:
     insufficient ...... 3  (generate + rewrite + generate)
 Hard cap is bounded by config.MAX_RETRIES.
 
-What replaced the old LLM graders:
-  - retrieval_grader (K calls)  -> local cross-encoder reranker (0 calls)
-  - hallucination_grader        -> number-grounding check in code (0 calls)
+What replaced the old LLM graders (all local, 0 LLM calls):
+  - retrieval_grader (K calls)  -> cross-encoder reranker
+  - hallucination_grader        -> verify node:
+        1. citation validation  (every [file, page N] must match a retrieved chunk)
+        2. NLI entailment       (every claim must be entailed by the chunk it cites)
   - answer_grader               -> generator returns a sentinel if it can't answer
 """
+import os
 import re
 from typing import List, TypedDict
 
+import numpy as np
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langgraph.graph import StateGraph, END
@@ -49,6 +53,11 @@ vectorstore = Chroma(
 retriever = vectorstore.as_retriever(search_kwargs={"k": config.FETCH_K})
 reranker = CrossEncoder(config.RERANK_MODEL)
 
+# Local NLI model: given (premise, hypothesis) -> contradiction / entailment / neutral
+nli = CrossEncoder(config.NLI_MODEL)
+_id2label = getattr(nli.model.config, "id2label", {}) or {}
+ENTAIL_IDX = next((int(i) for i, l in _id2label.items() if str(l).lower().startswith("entail")), 1)
+
 
 # ---------- helpers ----------
 def _format_context(documents) -> str:
@@ -60,23 +69,78 @@ def _format_context(documents) -> str:
     return "\n\n".join(parts)
 
 
-_CITATION = re.compile(r"\[[^\]]*\]")
-_NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_CITATION = re.compile(r"\[([^\[\]]+?),\s*page\s*(\d+|\?)\s*\]", re.I)
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z\"(])")
 
 
-def _numbers(text: str) -> set:
-    out = set()
-    for m in _NUMBER.findall(text):
-        n = m.replace(",", "").rstrip(".")
-        if len(n.replace(".", "")) >= 2:  # ignore list markers / single digits
-            out.add(n)
-    return out
+def _norm_source(source: str) -> str:
+    return os.path.basename(str(source).strip().replace("\\", "/")).lower()
 
 
-def _unsupported_numbers(answer: str, documents) -> set:
-    answer_nums = _numbers(_CITATION.sub("", answer))  # citations contain page numbers
-    context_nums = _numbers(_format_context(documents))
-    return answer_nums - context_nums
+def _doc_key(doc):
+    return (_norm_source(doc.metadata.get("source", "unknown")), str(doc.metadata.get("page", "?")))
+
+
+def _citations(text: str):
+    """Return [(normalized_source, page, raw_text), ...] for every [file, page N]."""
+    return [(_norm_source(m.group(1)), m.group(2).strip(), m.group(0)) for m in _CITATION.finditer(text)]
+
+
+def _split_claims(answer: str):
+    claims = []
+    for line in answer.splitlines():
+        line = re.sub(r"^\s*(?:[-*\u2022]|\d+[.)])\s+", "", line).strip()
+        if not line:
+            continue
+        claims.extend(s.strip() for s in _SENT_SPLIT.split(line) if s.strip())
+    return claims
+
+
+def _find_problems(answer: str, documents) -> List[str]:
+    """Zero-LLM verification. Returns a list of human-readable problems (empty = OK)."""
+    problems = []
+    by_key = {}
+    for d in documents:
+        by_key.setdefault(_doc_key(d), []).append(d)
+
+    # 1) Citation validation
+    all_cites = _citations(answer)
+    if not all_cites:
+        problems.append("The answer has no citations; cite [file, page N] for every claim.")
+    for raw in sorted({raw for src, page, raw in all_cites if (src, page) not in by_key}):
+        problems.append(f"Citation {raw} does not match any retrieved chunk.")
+
+    # 2) NLI entailment, one claim = one sentence
+    claims = []  # (text, premises)
+    for sentence in _split_claims(answer):
+        text = _CITATION.sub("", sentence).strip()
+        if len(text.split()) < 4 or text.endswith(":"):
+            continue  # headings / fragments carry no claim
+        cited = [(s, p) for s, p, _ in _citations(sentence)]
+        if config.REQUIRE_SENTENCE_CITATION and not cited:
+            problems.append(f'Sentence has no citation: "{text[:100]}"')
+        premises = list(dict.fromkeys(d.page_content for k in cited for d in by_key.get(k, [])))
+        claims.append((text, premises or [d.page_content for d in documents]))
+
+    pairs, owner = [], []
+    for i, (text, premises) in enumerate(claims):
+        for premise in premises:
+            pairs.append((premise, text))
+            owner.append(i)
+
+    if pairs:
+        logits = np.asarray(nli.predict(pairs, show_progress_bar=False), dtype=float)
+        logits = logits - logits.max(axis=1, keepdims=True)
+        probs = np.exp(logits)
+        probs = probs / probs.sum(axis=1, keepdims=True)
+        best = {}
+        for i, p in zip(owner, probs[:, ENTAIL_IDX]):
+            best[i] = max(best.get(i, 0.0), float(p))
+        for i, (text, _) in enumerate(claims):
+            if best.get(i, 0.0) < config.NLI_MIN_ENTAILMENT:
+                problems.append(f'Not supported by the context: "{text[:100]}"')
+
+    return problems[:6]
 
 
 # ---------- nodes ----------
@@ -123,28 +187,29 @@ def generate(state: GraphState) -> GraphState:
 
 
 def verify(state: GraphState) -> GraphState:
-    """Zero-LLM grounding check: every figure in the answer must appear in the context."""
+    """Zero-LLM check: valid citations + every claim entailed by the retrieved text."""
     if not state["answerable"]:
         return state
 
-    unsupported = _unsupported_numbers(state["generation"], state["documents"])
-    if not unsupported:
+    problems = _find_problems(state["generation"], state["documents"])
+    if not problems:
         return {**state, "feedback": ""}
 
-    listed = ", ".join(sorted(unsupported))
+    listed = "\n".join(f"- {p}" for p in problems)
     if state["retries"] < config.MAX_RETRIES:
         return {
             **state,
             "retries": state["retries"] + 1,
             "feedback": (
-                f"Your previous answer contained figures not found in the context: {listed}. "
-                "Use only figures that appear in the context. If a figure is derived, "
-                "show the calculation using cited numbers."
+                "Your previous answer had these problems:\n"
+                f"{listed}\n"
+                "Rewrite it using only claims that the context supports, one claim per "
+                "sentence, each ending with a [file, page N] citation copied from the context headers."
             ),
         }
 
     # Out of retry budget: return the answer, but flag it honestly.
-    warning = f"\n\n⚠ Could not verify these figures against the source documents: {listed}"
+    warning = f"\n\n\u26a0 Could not fully verify this answer against the source documents:\n{listed}"
     return {**state, "generation": state["generation"] + warning, "feedback": ""}
 
 
