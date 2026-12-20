@@ -1,95 +1,55 @@
 """
-LLM-backed chains used as nodes inside the LangGraph pipeline:
+LLM chains used as nodes inside the LangGraph pipeline.
 
-- retrieval_grader:     is a retrieved chunk actually relevant to the question?
-- answer_generator:     produce a grounded answer with citations
-- hallucination_grader: is the answer fully supported by the retrieved context?
-- answer_grader:        does the answer actually address the question asked?
-- query_rewriter:       rewrite the question for a better retrieval pass
+Only TWO LLM chains remain (down from five):
 
-These graders are what give "accurate answers like that" — a plain
-retrieve-then-generate chain has no way to notice a bad retrieval or a
-made-up answer. Each grader is a small, cheap LLM call that returns a
-structured true/false so the graph can decide what to do next.
+- answer_generator: grounded answer with citations. It also signals "not enough
+  info" by replying with a sentinel string, so no separate grader call is needed.
+- query_rewriter:   only runs when retrieval fails or the answer was
+  insufficient (rare path).
+
+Relevance grading is done locally by a cross-encoder reranker, and answer
+verification is done locally by citation validation + NLI entailment (see
+graph.py). Neither costs an LLM call.
 """
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_community.cache import SQLiteCache
+from langchain_core.globals import set_llm_cache
 from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_groq import ChatGroq
-from pydantic import BaseModel, Field
 
 import config
 
-llm = ChatGroq(model=config.LLM_MODEL, api_key=config.GROQ_API_KEY, temperature=0)
+# Identical prompts (same question + same context) are served from disk, so
+# repeated questions cost zero LLM calls.
+set_llm_cache(SQLiteCache(database_path=".llm_cache.db"))
+
+llm = ChatGroq(
+    model=config.LLM_MODEL,
+    api_key=config.GROQ_API_KEY,
+    temperature=0,
+    max_retries=2,
+)
+
+NOT_ENOUGH_INFO = "INSUFFICIENT_CONTEXT"
 
 
-# ---------- Retrieval grader ----------
-class GradeDocument(BaseModel):
-    relevant: str = Field(description="Answer exactly 'true' or 'false' — is the document chunk relevant to the question?")
-
-    @property
-    def is_relevant(self) -> bool:
-        return self.relevant.strip().lower() in ("true", "yes", "1")
-
-
-grade_doc_prompt = ChatPromptTemplate.from_messages([
-    ("system",
-     "You grade whether a retrieved document chunk is relevant to a user's "
-     "financial question. Respond true only if the chunk contains information "
-     "that helps answer the question."),
-    ("human", "Question: {question}\n\nDocument chunk:\n{document}"),
-])
-retrieval_grader = grade_doc_prompt | llm.with_structured_output(GradeDocument)
-
-
-# ---------- Answer generator ----------
+# ---------- Answer generator (1 call on the happy path) ----------
 generate_prompt = ChatPromptTemplate.from_messages([
     ("system",
      "You are a financial analyst assistant. Answer the question using ONLY the "
-     "provided context from financial documents. Cite the source filename and page "
-     "for every figure or claim, like [10-K_2025.pdf, page 12]. If the context does "
-     "not contain enough information, say so explicitly instead of guessing."),
-    ("human", "Context:\n{context}\n\nQuestion: {question}"),
+     "provided context from financial documents. Write one claim per sentence, and "
+     "end every sentence with its source citation copied exactly from the context "
+     "headers, like [10-K_2025.pdf, page 12]. Never state a number that does not "
+     "appear in the context; if you derive a figure, show the calculation using "
+     "cited numbers. If the context does not contain enough "
+     f"information to answer, reply with exactly {NOT_ENOUGH_INFO} and nothing else."),
+    ("human", "Context:\n{context}\n\nQuestion: {question}\n\n{feedback}"),
 ])
 answer_generator = generate_prompt | llm | StrOutputParser()
 
 
-# ---------- Hallucination grader ----------
-class GradeHallucination(BaseModel):
-    grounded: str = Field(description="Answer exactly 'true' or 'false' — is every claim in the answer supported by the context?")
-
-    @property
-    def is_grounded(self) -> bool:
-        return self.grounded.strip().lower() in ("true", "yes", "1")
-
-
-hallucination_prompt = ChatPromptTemplate.from_messages([
-    ("system",
-     "You check whether an answer is fully supported by the given context. "
-     "Respond true only if every claim and figure in the answer can be traced "
-     "back to the context. Numbers that don't appear in the context count as unsupported."),
-    ("human", "Context:\n{context}\n\nAnswer:\n{generation}"),
-])
-hallucination_grader = hallucination_prompt | llm.with_structured_output(GradeHallucination)
-
-
-# ---------- Answer relevance grader ----------
-class GradeAnswer(BaseModel):
-    addresses_question: str = Field(description="Answer exactly 'true' or 'false' — does the answer actually address the question?")
-
-    @property
-    def is_answered(self) -> bool:
-        return self.addresses_question.strip().lower() in ("true", "yes", "1")
-
-
-answer_grade_prompt = ChatPromptTemplate.from_messages([
-    ("system", "Check whether the answer actually addresses the user's question, "
-               "rather than being generic, off-topic, or evasive."),
-    ("human", "Question: {question}\n\nAnswer:\n{generation}"),
-])
-answer_grader = answer_grade_prompt | llm.with_structured_output(GradeAnswer)
-
-
-# ---------- Query rewriter ----------
+# ---------- Query rewriter (failure path only) ----------
 rewrite_prompt = ChatPromptTemplate.from_messages([
     ("system",
      "Rewrite the user's question to be more specific and better suited for "
