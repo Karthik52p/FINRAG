@@ -23,8 +23,10 @@ from typing import List, TypedDict
 
 import numpy as np
 from langchain_chroma import Chroma
+from langchain_core.documents import Document
 from langchain_huggingface import HuggingFaceEmbeddings
 from langgraph.graph import StateGraph, END
+from rank_bm25 import BM25Okapi
 from sentence_transformers import CrossEncoder
 
 import config
@@ -52,6 +54,31 @@ vectorstore = Chroma(
 # Over-fetch candidates; the reranker narrows them down for free.
 retriever = vectorstore.as_retriever(search_kwargs={"k": config.FETCH_K})
 reranker = CrossEncoder(config.RERANK_MODEL)
+
+
+# ---------- Hybrid search: BM25 (keywords) + Chroma (meaning), fused with RRF ----------
+def _tokenize(text: str) -> List[str]:
+    return re.findall(r"\w+", text.lower())
+
+
+_data = vectorstore.get()  # chunks already stored by ingest.py; restart the app after re-ingesting
+_bm25_docs = [
+    Document(page_content=t, metadata=m or {})
+    for t, m in zip(_data["documents"], _data["metadatas"])
+]
+_bm25 = BM25Okapi([_tokenize(d.page_content) for d in _bm25_docs]) if _bm25_docs else None
+
+
+def _rrf(result_lists, k: int = 60) -> List[object]:
+    """Reciprocal Rank Fusion: merge several ranked lists into one."""
+    scores, docs = {}, {}
+    for results in result_lists:
+        for rank, d in enumerate(results):
+            key = (d.metadata.get("source"), d.metadata.get("page"), d.page_content)
+            docs[key] = d
+            scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank + 1)
+    return [docs[key] for key in sorted(scores, key=scores.get, reverse=True)]
+
 
 # Local NLI model: given (premise, hypothesis) -> contradiction / entailment / neutral
 nli = CrossEncoder(config.NLI_MODEL)
@@ -145,8 +172,14 @@ def _find_problems(answer: str, documents) -> List[str]:
 
 # ---------- nodes ----------
 def retrieve(state: GraphState) -> GraphState:
-    docs = retriever.invoke(state["question"])
-    return {**state, "documents": docs}
+    query = state["question"]
+    dense = retriever.invoke(query)
+    sparse = []
+    if _bm25:
+        scores = _bm25.get_scores(_tokenize(query))
+        top = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[: config.FETCH_K]
+        sparse = [_bm25_docs[i] for i in top if scores[i] > 0]
+    return {**state, "documents": _rrf([dense, sparse])}
 
 
 def rerank(state: GraphState) -> GraphState:
